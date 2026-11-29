@@ -33,6 +33,12 @@ export async function loadSchedule(
 }
 
 type Status = keyof typeof messages.en.status;
+const statusMarker = { '0': '🔴', '1': '🟢', '3': '🟡' };
+
+const dateFormat = {
+	en: new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', timeZone: 'Europe/Kyiv' }),
+	uk: new Intl.DateTimeFormat('uk-UA', { day: 'numeric', month: 'short', timeZone: 'Europe/Kyiv' }),
+};
 
 function time(slot: number): string {
 	const hour = String(Math.floor(slot / 2)).padStart(2, '0');
@@ -49,42 +55,36 @@ function clockMinute(now: Date): number {
 	return hours * 60 + minutes;
 }
 
-type CardDetails = { checkedAt?: number; stale?: Schedule };
-
-export function currentSchedule(
-	result: VerifiedSchedule | undefined,
-	now: Date,
-	group: string,
-	language: Language,
-	details: CardDetails = {},
-): string {
+export function currentSchedule(result: VerifiedSchedule | undefined, now: Date, group: string, language: Language): string {
 	const copy = messages[language];
 	const date = scheduleDate(now);
-	const schedule = result?.schedule ?? details.stale;
-	const today = schedule?.today.date === date ? schedule.today : undefined;
+	const today = result?.schedule.today.date === date ? result.schedule.today : undefined;
 	const minute = clockMinute(now);
 	const slot = Math.floor(minute / 30);
 	const scheduled = today ? outageIntervals(today) : [];
-	const current = scheduled.find(({ start, end }) => start <= slot && end > slot);
-	const status = today ? copy.status[today.slots[slot] as Status] : copy.unknownStatus;
-	const currentStatus = current ? `${status} · ${range(current.start, current.end)}` : status;
-	const sections = [`· <b>${copy.nowShort}</b>\n${currentStatus}`];
-	const upcoming = scheduled.filter(({ start }) => start > slot);
-	const next: string[] = [];
-	if (current && today?.slots[current.end] === '1') next.push(`${copy.status['1']} · <b>${time(current.end)}</b>`);
-	for (const { start, end, status } of upcoming) {
-		const minutes = start * 30 - minute;
-		const countdown = !next.length && status === '0' && minutes <= defaultAlerts.minutes ? ` · <i>${copy.inMinutes(minutes)}</i>` : '';
-		next.push(`${copy.outageLabels[status]} · ${range(start, end)}${countdown}`);
+	const current = today?.slots[slot] as Status | undefined;
+	let next = copy.unknownTransition;
+	if (today && current) {
+		let transition = slot + 1;
+		while (today.slots[transition] === current) transition++;
+		const status = today.slots[transition] as Status | undefined;
+		next = copy.noTransition;
+		if (status) {
+			const minutes = transition * 30 - minute;
+			const countdown = status === '0' && minutes <= defaultAlerts.minutes ? ` · <i>${copy.inMinutes(minutes)}</i>` : '';
+			next = `${copy.nextAt[status]} <b>${time(transition)}</b>${countdown}`;
+		}
 	}
-	if (!today) next.push(copy.unknownTransition);
-	if (next.length) sections.push([`· <b>${copy.nextShort}</b>`, ...next].join('\n'));
-	else if (!current) sections.push(scheduled.length ? copy.noRemainingOutages : copy.noOutages);
-	if (details.checkedAt !== undefined) {
-		const [, updatedTime] = kyiv.format(new Date(details.checkedAt)).split(' ');
-		sections.push(`<i>${result ? copy.updatedAt : copy.lastUpdate}</i> <b>${updatedTime}</b>`);
+	const currentStatus = current ? statusMarker[current] + ' ' + copy.status[current] : copy.unknownStatus;
+	const summary = `<b>${copy.nowShort}</b> · ${currentStatus}\n<b>${copy.nextShort}</b> · ${next}`;
+	const scheduleLines = [`<b>${dateFormat[language].format(now)}</b> · <i>${copy.localTime}</i>`];
+	const remaining = scheduled.filter(({ end }) => end > slot);
+	for (const { start, end, status } of remaining) {
+		const active = start <= slot ? ` · <i>${copy.inProgress}</i>` : '';
+		scheduleLines.push(`${range(start, end)} · ${copy.outageLabels[status]}${active}`);
 	}
-	return formatMessage(group, language, sections.join('\n\n'), copy.todayTitle);
+	if (today && !remaining.length) scheduleLines.push(scheduled.length ? copy.noRemainingOutages : copy.noOutages);
+	return formatMessage(group, language, summary + '\n\n' + scheduleLines.join('\n'));
 }
 
 type Interval = { start: number; end: number; status: '0' | '3' };
@@ -103,21 +103,26 @@ function outageIntervals(day: Day): Interval[] {
 
 function describeUpdate(before: Day, after: Day, language: Language, currentSlot: number): string[] {
 	const copy = messages[language];
-	const changes = new Map<string, string[]>();
+	const changes = new Map<Status, string[]>();
 	for (let start = 0; start < after.slots.length;) {
-		const oldStatus = before.slots[start] as Status;
-		const newStatus = after.slots[start] as Status;
+		const status = after.slots[start] as Status;
+		if (before.slots[start] === status) {
+			start++;
+			continue;
+		}
 		let end = start + 1;
-		while (before.slots[end] === oldStatus && after.slots[end] === newStatus) end++;
-		if (oldStatus !== newStatus && end > currentSlot) {
-			const transition = `${copy.status[oldStatus]} → ${copy.status[newStatus]}`;
-			const ranges = changes.get(transition) ?? [];
+		while (after.slots[end] === status && before.slots[end] !== status) end++;
+		if (end > currentSlot) {
+			const ranges = changes.get(status) ?? [];
 			ranges.push(range(start, end));
-			changes.set(transition, ranges);
+			changes.set(status, ranges);
 		}
 		start = end;
 	}
-	return Array.from(changes, ([transition, ranges]) => `${ranges.join(', ')} · ${transition}`);
+	return Array.from(changes, ([status, ranges]) => {
+		const label = status === '3' ? copy.possibleOutage : copy.status[status];
+		return [`<b>${label}</b>`, ...ranges].join('\n');
+	});
 }
 
 const legacyReminderLabels = { '0': '🔴 Corte previsto', '1': '🟢 Suministro previsto' };
@@ -151,7 +156,7 @@ export function notification(
 	preferences: AlertPreferences = defaultAlerts,
 ) {
 	const copy = messages[language];
-	const messagesToSend: { text: string; snapshot: Snapshot }[] = [];
+	const messagesToSend: { text: string; snapshot: Snapshot; kind: 'update' | 'reminder' }[] = [];
 	const old = previous?.schedule.today;
 	const { schedule } = result;
 	const day = schedule.today;
@@ -168,8 +173,8 @@ export function notification(
 	if (preferences.updates && changed) {
 		const changes = describeUpdate(old, day, language, slot);
 		if (changes.length) {
-			const body = `· <b>${copy.updated}</b>\n\n${changes.join('\n')}`;
-			messagesToSend.push({ text: formatMessage(group, language, body, copy.updateTitle), snapshot });
+			const body = `<b>${copy.updateTitle}</b> · <b>${dateFormat[language].format(now)}</b>\n\n${changes.join('\n\n')}`;
+			messagesToSend.push({ text: formatMessage(group, language, body), snapshot, kind: 'update' });
 		}
 	}
 	for (let next = slot + 1; next < day.slots.length && next * 30 - minute <= preferences.minutes; next++) {
@@ -179,9 +184,9 @@ export function notification(
 		const enabled = status === '1' ? preferences.return : preferences.cutoff;
 		if (enabled && !warnings.includes(key + status) && !warnings.includes(key + legacyReminderLabels[status])) {
 			const minutes = next * 30 - minute;
-			const body = `· <b>${time(next)}</b> · ${copy.events[status]} · <i>${copy.inMinutes(minutes)}</i>`;
+			const body = `<b>${copy.events[status]}</b>\n<b>${time(next)}</b> · <i>${copy.inMinutes(minutes)}</i>`;
 			snapshot = { ...snapshot, warnings: [...warnings, key + status] };
-			messagesToSend.push({ text: formatMessage(group, language, body, copy.reminderTitles[status]), snapshot });
+			messagesToSend.push({ text: formatMessage(group, language, body), snapshot, kind: 'reminder' });
 		}
 		break;
 	}

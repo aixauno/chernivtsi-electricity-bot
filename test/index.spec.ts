@@ -44,7 +44,7 @@ describe('Chernivtsi electricity bot', () => {
 			expect(fetchMock).toHaveBeenCalledTimes(1);
 			expect(fetchMock).toHaveBeenCalledWith(source, expect.objectContaining({ cache: 'no-store' }));
 			expect(Object.keys(schedule.schedule)).toEqual(['today']);
-			expect(currentSchedule(schedule, now, '10', 'en')).toContain('· <b>NEXT</b>\nOutage · <b>11:00–14:00</b>');
+			expect(currentSchedule(schedule, now, '10', 'en')).toContain('<b>NEXT</b> · Outage expected at <b>11:00</b>');
 			date = '2026-11-25';
 			await expect(loadSchedule('10', now)).rejects.toThrow('no verified schedule');
 			date = '2026-11-26';
@@ -78,8 +78,9 @@ describe('Chernivtsi electricity bot', () => {
 		const fromPayload = parseEnergyUa(page(today, tomorrow), '10', date);
 		expect(fromPayload).toEqual(parseEnergyUa(html, '10', date));
 		const card = currentSchedule({ schedule: fromPayload }, new Date('2026-11-26T23:45:00+02:00'), '10', 'en');
-		expect(card).toContain('<b>Today status · Chernivtsi · Group 10</b>');
-		expect(card).not.toMatch(/NEXT|Tomorrow|00:00–02:00/);
+		expect(card).toContain('<b>Chernivtsi · Group 10</b>');
+		expect(card).toContain('<b>NEXT</b> · No more changes today');
+		expect(card).not.toMatch(/Tomorrow|00:00–02:00/);
 	});
 
 	it('queries the live mirror between browser reads and after the daily browser budget is reached', async () => {
@@ -149,6 +150,7 @@ describe('Chernivtsi electricity bot', () => {
 				);
 			}
 			if (String(url).endsWith('/getUpdates')) return Response.json({ ok: true, result: [] });
+			if (String(url).endsWith('/answerCallbackQuery')) return Response.json({ ok: true });
 			send(JSON.parse(String(options?.body)));
 			return Response.json({ ok: true });
 		});
@@ -157,7 +159,7 @@ describe('Chernivtsi electricity bot', () => {
 			primaryAvailable = true;
 			vi.setSystemTime(new Date('2026-11-26T12:39:00+02:00'));
 			await worker.scheduled(cron, bindings);
-			expect(send.mock.lastCall?.[0].text).toContain('<b>13:00–13:30</b> · Outage expected → Power expected');
+			expect(send.mock.lastCall?.[0].text).toContain('<b>Power expected</b>\n<b>13:00–13:30</b>');
 			send.mockClear();
 
 			primaryAvailable = false;
@@ -165,10 +167,13 @@ describe('Chernivtsi electricity bot', () => {
 			const status = await SELF.fetch('https://example.com/telegram', {
 				method: 'POST',
 				headers: { 'X-Telegram-Bot-Api-Secret-Token': secret },
-				body: JSON.stringify({ update_id: 31, message: { chat: { id: 123 }, text: '/status' } }),
+				body: JSON.stringify({
+					update_id: 31,
+					callback_query: { id: '31', data: 'view:today', message: { message_id: 1, chat: { id: 123 } } },
+				}),
 			});
 			expect(status.status).toBe(204);
-			expect(send.mock.lastCall?.[0].text).toContain('Outage · <b>13:30–16:00</b>\n\n<i>Last update</i> <b>12:39</b>');
+			expect(send.mock.lastCall?.[0].text).toContain('<b>26 Nov</b> · <i>Kyiv time</i>\n<b>13:30–16:00</b> · Outage');
 			await worker.scheduled(cron, bindings);
 			expect(send).toHaveBeenCalledTimes(1);
 			expect(fetchMock.mock.calls.filter(([url]) => url === source)).toHaveLength(3);
@@ -178,7 +183,7 @@ describe('Chernivtsi electricity bot', () => {
 			vi.setSystemTime(new Date('2026-11-26T13:15:00+02:00'));
 			await worker.scheduled(cron, bindings);
 			expect(send.mock.lastCall?.[0].text).toBe(
-				'<b>Outage reminder · Chernivtsi · Group 10</b>\n────────────────────\n\n· <b>13:30</b> · Power outage soon · <i>in 15 min</i>',
+				'<b>Chernivtsi · Group 10</b>\n────────────────────\n\n<b>Outage expected</b>\n<b>13:30</b> · <i>in 15 min</i>',
 			);
 			await worker.scheduled(cron, bindings);
 			expect(send).toHaveBeenCalledTimes(2);
@@ -238,7 +243,8 @@ describe('Chernivtsi electricity bot', () => {
 			expect(send.mock.lastCall?.[0]).toEqual(send.mock.calls[0][0]);
 			expect(send.mock.lastCall?.[0]).toMatchObject({
 				chat_id: '123',
-				text: expect.stringContaining('<b>13:00–14:00</b> · Outage expected → Power expected'),
+				text: expect.stringContaining('<b>Power expected</b>\n<b>13:00–14:00</b>'),
+				reply_markup: { inline_keyboard: [[{ text: 'Today’s schedule', callback_data: 'view:today' }]] },
 			});
 			atMinute(8);
 			await worker.scheduled(cron, bindings);
@@ -254,12 +260,12 @@ describe('Chernivtsi electricity bot', () => {
 			useBackup = true;
 			atMinute(9);
 			await worker.scheduled(cron, bindings);
-			expect(send.mock.lastCall?.[0].text).toContain('<b>14:00–15:00</b> · Outage expected → Power expected');
+			expect(send.mock.lastCall?.[0].text).toContain('<b>Power expected</b>\n<b>14:00–15:00</b>');
 
 			useBackup = false;
 			atMinute(12);
 			await worker.scheduled(cron, bindings);
-			expect(send.mock.lastCall?.[0].text).toContain('<b>14:00–15:00</b> · Power expected → Outage expected');
+			expect(send.mock.lastCall?.[0].text).toContain('<b>Outage expected</b>\n<b>14:00–15:00</b>');
 			atMinute(13);
 			await worker.scheduled(cron, bindings);
 			expect(send).toHaveBeenCalledTimes(4);
@@ -299,8 +305,8 @@ describe('Chernivtsi electricity bot', () => {
 			expect(send.mock.lastCall?.[0]).toMatchObject({ chat_id: '123', parse_mode: 'HTML' });
 			const message = send.mock.lastCall?.[0].text;
 			expect(message).toBe(
-				'<b>Schedule update · Chernivtsi · Group 10</b>\n────────────────────\n\n' +
-					'· <b>Updated</b>\n\n<b>23:00–23:30</b> · Power expected → Supply uncertain',
+				'<b>Chernivtsi · Group 10</b>\n────────────────────\n\n' +
+					'<b>Schedule update</b> · <b>26 Nov</b>\n\n<b>Possible outage</b>\n<b>23:00–23:30</b>',
 			);
 			expect(message).not.toContain('16:00–17:00');
 			await worker.scheduled(cron, bindings);
@@ -350,11 +356,11 @@ describe('Chernivtsi electricity bot', () => {
 		try {
 			const card = currentSchedule(await loadSchedule('10', now), now, '10', 'en');
 			expect(card).toBe(
-				'<b>Today status · Chernivtsi · Group 10</b>\n────────────────────\n\n' +
-					'· <b>NOW</b>\nOutage expected · <b>13:00–16:00</b>\n\n· <b>NEXT</b>\n' +
-					'Supply uncertain · <b>16:00–16:30</b>\n' +
-					'Outage · <b>19:00–21:00</b>\n' +
-					'Supply uncertain · <b>21:00–21:30</b>',
+				'<b>Chernivtsi · Group 10</b>\n────────────────────\n\n' +
+					'<b>NOW</b> · 🔴 Outage expected\n<b>NEXT</b> · Supply uncertain from <b>16:00</b>\n\n' +
+					'<b>26 Nov</b> · <i>Kyiv time</i>\n' +
+					'<b>13:00–16:00</b> · Outage · <i>now</i>\n<b>16:00–16:30</b> · Supply uncertain\n' +
+					'<b>19:00–21:00</b> · Outage\n<b>21:00–21:30</b> · Supply uncertain',
 			);
 			date = '25 листопада';
 			await expect(loadSchedule('10', now)).rejects.toThrow('HTTP 403');
@@ -371,17 +377,28 @@ describe('Chernivtsi electricity bot', () => {
 		vi.setSystemTime(now);
 		const date = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Kyiv' }).format(now);
 		const sends: { chat_id: string; text: string }[] = [];
+		const edits = vi.fn();
 		let slots = '0'.repeat(48);
-		const post = (update_id: number, id: number, text: string) =>
+		const post = (update_id: number, id: number, text: string, callback = false) =>
 			SELF.fetch('https://example.com/telegram', {
 				method: 'POST',
 				headers: { 'X-Telegram-Bot-Api-Secret-Token': secret },
-				body: JSON.stringify({ update_id, message: { chat: { id, type: 'private' }, text } }),
+				body: JSON.stringify(
+					callback
+						? {
+								update_id,
+								callback_query: { id: String(update_id), data: text, message: { message_id: 7, chat: { id, type: 'private' } } },
+							}
+						: { update_id, message: { chat: { id, type: 'private' }, text } },
+				),
 			});
 		const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, options) => {
 			if (url === source) return energyPage(date, `00:00 – 24:00 ${slots[0] === '0' ? 'Немає світла' : 'Є світло'}`);
 			if (String(url).endsWith('/getUpdates')) return Response.json({ ok: true, result: [] });
-			sends.push(JSON.parse(String(options?.body)));
+			if (String(url).endsWith('/answerCallbackQuery')) return Response.json({ ok: true });
+			const body = JSON.parse(String(options?.body));
+			if (String(url).endsWith('/editMessageText')) edits(body);
+			else sends.push(body);
 			return Response.json({ ok: true });
 		});
 		try {
@@ -416,15 +433,43 @@ describe('Chernivtsi electricity bot', () => {
 			expect(sends).toEqual([
 				expect.objectContaining({
 					chat_id: '456',
-					text: expect.stringContaining('· <b>Оновлено</b>'),
+					text: expect.stringContaining('<b>Оновлення графіка</b>'),
 				}),
 			]);
 			await post(64, 456, '✓ Зміни графіка');
+			expect(sends.at(-1)?.text).toContain('<b>Сповіщення увімкнено</b>');
 			slots = '0'.repeat(48);
 			sends.length = 0;
 			vi.setSystemTime(now.getTime() + 6 * 60_000);
 			await worker.scheduled(cron, bindings);
 			expect(sends).toEqual([]);
+			await post(65, 123, 'Alert settings');
+			expect(sends.at(-1)?.text).toContain('<b>Alerts are off</b>\nYour preferences are saved.');
+			const panelsSent = sends.length;
+			expect((await post(66, 456, 'alerts:minutes:30', true)).status).toBe(204);
+			expect((await post(67, 456, 'alerts:off', true)).status).toBe(204);
+			expect(edits.mock.lastCall?.[0]).toMatchObject({
+				message_id: 7,
+				text: expect.stringContaining('<b>Сповіщення вимкнено</b>'),
+				reply_markup: { inline_keyboard: [[{ text: 'Отримувати сповіщення', callback_data: 'alerts:on' }]] },
+			});
+			expect((await post(68, 456, 'alerts:on', true)).status).toBe(204);
+			expect(edits.mock.lastCall?.[0]).toMatchObject({
+				message_id: 7,
+				text: expect.stringContaining('<b>Сповіщення увімкнено</b>'),
+				reply_markup: {
+					inline_keyboard: expect.arrayContaining([
+						[{ text: '○ Зміни графіка', callback_data: 'alerts:updates:on' }],
+						expect.arrayContaining([{ text: '✓ 30 хв', callback_data: 'alerts:minutes:30' }]),
+					]),
+				},
+			});
+			expect((await post(69, 456, 'alerts:updates:on', true)).status).toBe(204);
+			expect(edits.mock.lastCall?.[0].reply_markup.inline_keyboard[0][0]).toEqual({
+				text: '✓ Зміни графіка',
+				callback_data: 'alerts:updates:off',
+			});
+			expect(sends).toHaveLength(panelsSent);
 		} finally {
 			fetchMock.mockRestore();
 		}
@@ -447,7 +492,7 @@ describe('Chernivtsi electricity bot', () => {
 		});
 		try {
 			for (const [update_id, text, elapsed, checks] of [
-				[71, 'Today', 0, 1],
+				[71, 'Today’s schedule', 0, 1],
 				[72, '/status', 179_999, 1],
 				[73, '/status', 180_000, 2],
 				[74, '/tomorrow', 180_001, 2],
@@ -469,7 +514,10 @@ describe('Chernivtsi electricity bot', () => {
 					text: expect.stringContaining('No outages scheduled.'),
 				}),
 			);
-			expect(sent.mock.calls[0][0]).not.toHaveProperty('reply_markup');
+			expect(sent.mock.calls[0][0].reply_markup).toEqual({
+				keyboard: [[{ text: 'Today’s schedule' }], [{ text: 'Alerts' }, { text: 'Language' }]],
+				resize_keyboard: true,
+			});
 			expect(sent).toHaveBeenNthCalledWith(3, expect.objectContaining({ text: expect.stringContaining('00:00–24:00') }));
 			await worker.scheduled(createScheduledController({ cron: '* * * * *' }), bindings);
 			expect(fetchMock.mock.calls.filter(([url]) => url === source)).toHaveLength(3);
@@ -548,17 +596,18 @@ describe('Chernivtsi electricity bot', () => {
 
 			vi.setSystemTime(now.getTime() + 180_000);
 			await press(84, 'status');
-			expect(edits.mock.lastCall?.[0].text).toContain('Outage · <b>14:00–16:00</b>');
+			expect(edits.mock.lastCall?.[0].text).toContain('<b>14:00–16:00</b> · Outage');
 			outage = 15;
 			vi.setSystemTime(now.getTime() + 360_000);
 			await press(85, 'status');
-			expect(edits.mock.lastCall?.[0].text).toContain('Outage · <b>15:00–16:00</b>');
+			expect(edits.mock.lastCall?.[0].text).toContain('<b>15:00–16:00</b> · Outage');
 			offline = true;
 			vi.setSystemTime(now.getTime() + 540_000);
 			await press(86, 'status');
 			expect(edits.mock.lastCall?.[0].text).toBe(
-				'<b>Today status · Chernivtsi · Group 10</b>\n────────────────────\n\n' +
-					'· <b>NOW</b>\nPower expected\n\n· <b>NEXT</b>\nOutage · <b>15:00–16:00</b>\n\n<i>Last update</i> <b>12:51</b>',
+				'<b>Chernivtsi · Group 10</b>\n────────────────────\n\n' +
+					'<b>NOW</b> · 🟢 Power expected\n<b>NEXT</b> · Outage expected at <b>15:00</b>\n\n' +
+					'<b>26 Nov</b> · <i>Kyiv time</i>\n<b>15:00–16:00</b> · Outage',
 			);
 		} finally {
 			warn.mockRestore();
@@ -629,7 +678,7 @@ describe('Chernivtsi electricity bot', () => {
 			await worker.scheduled(createScheduledController({ cron: '* * * * *' }), bindings);
 			expect(checks).toBe(2);
 			expect(sends).toHaveBeenCalledTimes(1);
-			expect(sends.mock.calls[0][0]).toContain('Outage expected · <b>00:00–24:00</b>');
+			expect(sends.mock.calls[0][0]).toContain('<b>00:00–24:00</b> · Outage');
 		} finally {
 			fetchMock.mockRestore();
 		}
@@ -677,7 +726,7 @@ describe('Chernivtsi electricity bot', () => {
 			expect(telegram).toHaveBeenLastCalledWith({
 				chat_id: '123',
 				parse_mode: 'HTML',
-				text: expect.stringContaining('<b>Outage reminder · Chernivtsi · Group 10</b>'),
+				text: expect.stringContaining('<b>Outage expected</b>\n<b>13:00</b> · <i>in 15 min</i>'),
 			});
 		} finally {
 			fetchMock.mockRestore();
@@ -706,10 +755,10 @@ describe('Chernivtsi electricity bot', () => {
 			await expect(worker.scheduled(cron, bindings)).rejects.toThrow('Telegram sendMessage failed. HTTP 503.');
 			await worker.scheduled(cron, bindings);
 			await worker.scheduled(cron, bindings);
-			expect(send.mock.calls.map(([{ text }]) => text.split(' · ')[0])).toEqual([
-				'<b>Schedule update',
-				'<b>Outage reminder',
-				'<b>Outage reminder',
+			expect(send.mock.calls.map(([{ text }]) => text.split('\n')[3])).toEqual([
+				'<b>Schedule update</b> · <b>26 Nov</b>',
+				'<b>Outage expected</b>',
+				'<b>Outage expected</b>',
 			]);
 		} finally {
 			fetchMock.mockRestore();
@@ -861,8 +910,9 @@ describe('Chernivtsi electricity bot', () => {
 				expect.objectContaining({
 					parse_mode: 'HTML',
 					text:
-						'<b>Стан на сьогодні · Чернівці · Група 10</b>\n────────────────────\n\n' +
-						'· <b>ЗАРАЗ</b>\nСтан невідомий\n\n· <b>ДАЛІ</b>\nЧас наступної зміни невідомий',
+						'<b>Чернівці · Група 10</b>\n────────────────────\n\n' +
+						'<b>ЗАРАЗ</b> · Стан невідомий\n<b>ДАЛІ</b> · Час наступної зміни невідомий\n\n' +
+						'<b>26 лист.</b> · <i>Київський час</i>',
 				}),
 			]);
 		} finally {
@@ -880,9 +930,9 @@ describe('schedule cards and reminders', () => {
 	it('shows the next change to expected power', () => {
 		const today = currentSchedule(result, now, '10', 'en');
 		expect(today).toBe(
-			'<b>Today status · Chernivtsi · Group 10</b>\n────────────────────\n\n' +
-				'· <b>NOW</b>\nOutage expected · <b>14:00–16:00</b>\n\n' +
-				'· <b>NEXT</b>\nPower expected · <b>16:00</b>\nOutage · <b>18:00–19:00</b>',
+			'<b>Chernivtsi · Group 10</b>\n────────────────────\n\n' +
+				'<b>NOW</b> · 🔴 Outage expected\n<b>NEXT</b> · Power expected back at <b>16:00</b>\n\n' +
+				'<b>26 Nov</b> · <i>Kyiv time</i>\n<b>14:00–16:00</b> · Outage · <i>now</i>\n<b>18:00–19:00</b> · Outage',
 		);
 	});
 
@@ -891,22 +941,19 @@ describe('schedule cards and reminders', () => {
 		const example = {
 			schedule: { today: { ...result.schedule.today, slots: '1'.repeat(26) + '0'.repeat(6) + '1'.repeat(5) + '333' + '1'.repeat(8) } },
 		};
-		const today = currentSchedule(example, beforeOutage, '10', 'en', { checkedAt: beforeOutage.getTime() });
+		const today = currentSchedule(example, beforeOutage, '10', 'en');
 		expect(today).toBe(
-			'<b>Today status · Chernivtsi · Group 10</b>\n────────────────────\n\n' +
-				'· <b>NOW</b>\nPower expected\n\n· <b>NEXT</b>\nOutage · <b>13:00–16:00</b> · <i>in 15 min</i>\n' +
-				'Supply uncertain · <b>18:30–20:00</b>\n\n<i>Updated at</i> <b>12:45</b>',
+			'<b>Chernivtsi · Group 10</b>\n────────────────────\n\n' +
+				'<b>NOW</b> · 🟢 Power expected\n<b>NEXT</b> · Outage expected at <b>13:00</b> · <i>in 15 min</i>\n\n' +
+				'<b>26 Nov</b> · <i>Kyiv time</i>\n<b>13:00–16:00</b> · Outage\n<b>18:30–20:00</b> · Supply uncertain',
 		);
 	});
 
-	it('hides completed outages and keeps the upcoming schedule when a check fails', () => {
+	it('hides completed outages and keeps the upcoming schedule', () => {
 		const endOfOutage = new Date('2026-11-26T16:00:00+02:00');
 		const today = currentSchedule(result, endOfOutage, '10', 'en');
 		expect(today).not.toContain('14:00–16:00');
 		expect(today).toContain('<b>18:00–19:00</b>');
-		const stale = currentSchedule(undefined, endOfOutage, '10', 'en', { stale: result.schedule, checkedAt: now.getTime() });
-		expect(stale).toBe(today + '\n\n<i>Last update</i> <b>15:45</b>');
-
 		const evening = new Date('2026-11-26T21:35:00+02:00');
 		expect(currentSchedule(result, evening, '10', 'en')).toContain('No more outages scheduled for today.');
 		const ukrainian = currentSchedule(result, evening, '10', 'uk');
@@ -930,8 +977,7 @@ describe('schedule cards and reminders', () => {
 		const previous = { schedule: result.schedule };
 		const reminder = notification(result, now, '10', 'en', previous);
 		expect(reminder.messages[0]?.text).toBe(
-			'<b>Power return · Chernivtsi · Group 10</b>\n────────────────────\n\n' +
-				'· <b>16:00</b> · Power expected back soon · <i>in 15 min</i>',
+			'<b>Chernivtsi · Group 10</b>\n────────────────────\n\n<b>Power expected back</b>\n<b>16:00</b> · <i>in 15 min</i>',
 		);
 		expect(notification(result, now, '10', 'en', reminder.snapshot).messages).toEqual([]);
 		expect(notification(result, now, '10', 'en', previous, { ...defaultAlerts, return: false }).messages).toEqual([]);
@@ -954,8 +1000,7 @@ describe('schedule cards and reminders', () => {
 
 		const restored = notification(result, now, '10', 'en', canceled.snapshot, preferences);
 		expect(restored.messages.map(({ text }) => text)).toEqual([
-			'<b>Power return · Chernivtsi · Group 10</b>\n────────────────────\n\n' +
-				'· <b>16:00</b> · Power expected back soon · <i>in 15 min</i>',
+			'<b>Chernivtsi · Group 10</b>\n────────────────────\n\n<b>Power expected back</b>\n<b>16:00</b> · <i>in 15 min</i>',
 		]);
 		expect(notification(result, now, '10', 'en', restored.snapshot, preferences).messages).toEqual([]);
 	});
@@ -964,7 +1009,10 @@ describe('schedule cards and reminders', () => {
 		const uncertain = result.schedule.today.slots.replace(/^(.){32}1/u, (prefix) => prefix.slice(0, -1) + '3');
 		const withUncertainty = { ...result, schedule: { ...result.schedule, today: { ...result.schedule.today, slots: uncertain } } };
 		const status = currentSchedule(withUncertainty, now, '10', 'en');
-		expect(status).toContain('· <b>NEXT</b>\nSupply uncertain · <b>16:00–16:30</b>');
+		expect(status).toContain('<b>NEXT</b> · Supply uncertain from <b>16:00</b>');
+		expect(currentSchedule(withUncertainty, new Date('2026-11-26T16:15:00+02:00'), '10', 'en')).toContain(
+			'<b>NEXT</b> · Power expected back at <b>16:30</b>',
+		);
 		expect(notification(withUncertainty, now, '10', 'en', { schedule: withUncertainty.schedule }).messages).toEqual([]);
 		const revised = notification(
 			result,
@@ -977,33 +1025,37 @@ describe('schedule cards and reminders', () => {
 			{ ...defaultAlerts, return: false },
 		);
 		const message = revised.messages[0]?.text;
-		expect(message).toContain('· <b>Updated</b>');
+		expect(message).toContain('<b>Schedule update</b> · <b>26 Nov</b>');
 		expect(message).not.toContain('09:00–10:00');
 		expect(message).not.toContain('14:00–14:30');
-		expect(message).toContain('<b>18:00–19:00</b> · Power expected → Outage expected');
+		expect(message).toContain('<b>Outage expected</b>\n<b>18:00–19:00</b>');
 	});
 
-	it('lists all six schedule transitions and keeps every affected time range', () => {
+	it('groups all six schedule transitions under the three resulting states', () => {
 		const midnight = new Date('2026-11-26T00:00:00+02:00');
 		const previous = { today: { date: '2026-11-26', slots: '001133'.repeat(8) } };
 		const revised = { schedule: { today: { ...previous.today, slots: '130301'.repeat(8) } } };
 		const alert = notification(revised, midnight, '10', 'en', { schedule: previous }).messages[0]?.text;
-		const changes = alert?.split('· <b>Updated</b>\n\n')[1];
-		const lines = changes?.split('\n') ?? [];
-		expect(lines.map((line) => line.split(' · ')[1])).toEqual([
-			'Outage expected → Power expected',
-			'Outage expected → Supply uncertain',
-			'Power expected → Outage expected',
-			'Power expected → Supply uncertain',
-			'Supply uncertain → Outage expected',
-			'Supply uncertain → Power expected',
-		]);
-		for (const line of lines) expect(line.match(/<b>/g)).toHaveLength(8);
-		expect(lines.at(-1)).toContain('<b>23:30–24:00</b>');
+		const changes = alert?.split('<b>26 Nov</b>\n\n')[1];
+		const blocks = changes?.split('\n\n').map((block) => block.split('\n')) ?? [];
+		expect(blocks.map(([label]) => label)).toEqual(['<b>Power expected</b>', '<b>Possible outage</b>', '<b>Outage expected</b>']);
+		expect(blocks.map(([, ...ranges]) => ranges.length)).toEqual([9, 16, 16]);
+		expect(blocks[0]).toContain('<b>02:30–03:30</b>');
+		expect(blocks[0].at(-1)).toBe('<b>23:30–24:00</b>');
 
 		const ukrainian = notification(revised, midnight, '10', 'uk', { schedule: previous }).messages[0]?.text ?? '';
-		expect(ukrainian).toContain('· <b>Оновлено</b>');
-		expect(ukrainian).toContain('Електропостачання невизначене → Очікується відключення');
+		expect(ukrainian).toContain('<b>Оновлення графіка</b>');
+		expect(ukrainian).toContain('<b>Очікується електропостачання</b>');
+		expect(ukrainian).toContain('<b>Можливе відключення</b>');
+		expect(ukrainian).toContain('<b>Очікується відключення</b>');
 		expect(ukrainian.replace(/<[^>]+>/g, '').length).toBeLessThanOrEqual(4096);
+	});
+
+	it('puts disjoint ranges for the same resulting state on separate lines', () => {
+		const midnight = new Date('2026-11-26T00:00:00+02:00');
+		const previous = { today: { date: '2026-11-26', slots: '1001100' + '1'.repeat(41) } };
+		const revised = { schedule: { today: { ...previous.today, slots: '1'.repeat(48) } } };
+		const alert = notification(revised, midnight, '10', 'en', { schedule: previous }).messages[0]?.text;
+		expect(alert?.split('\n').slice(-3).join('\n')).toBe('<b>Power expected</b>\n<b>00:30–01:30</b>\n<b>02:30–03:30</b>');
 	});
 });
