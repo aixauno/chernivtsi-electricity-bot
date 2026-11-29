@@ -2,12 +2,13 @@ import { DurableObject } from 'cloudflare:workers';
 import { scheduleDate, type Day } from './energy-ua';
 import { readBrowserSchedule } from './energy-ua-browser';
 import {
-	alertMenu,
+	alertPanel,
 	defaultAlerts,
 	languageMenu,
 	menu,
 	formatMessage,
 	messages,
+	parseAlertAction,
 	parseCommand,
 	type AlertPreferences,
 	type Language,
@@ -31,7 +32,7 @@ const pollingOffsetLifetimeMs = 24 * 60 * 60_000;
 
 type PollingOffset = { offset: number; updatedAt: number };
 
-type SuccessfulCheck = { checkedAt: number; result: VerifiedSchedule; observedBackup?: Day; retainedAt?: number };
+type SuccessfulCheck = { checkedAt: number; result: VerifiedSchedule; observedBackup?: Day };
 type ScheduleCheck = { date: string } & (SuccessfulCheck | { checkedAt: number; error: string; lastSuccess?: SuccessfulCheck });
 
 async function subscribers(storage: Pick<DurableObjectStorage, 'get'>, owner: string): Promise<string[]> {
@@ -183,7 +184,6 @@ export class ElectricityMonitor extends DurableObject<BotEnv> {
 						checkedAt,
 						result: lastSuccess.result,
 						observedBackup,
-						retainedAt: lastSuccess.retainedAt ?? lastSuccess.checkedAt,
 					};
 				}
 				return { date, checkedAt, result, observedBackup: reported };
@@ -230,58 +230,53 @@ export class ElectricityMonitor extends DurableObject<BotEnv> {
 		const languageKey = 'telegram:language:' + chatId;
 		if (command === 'en' || command === 'uk') {
 			await this.ctx.storage.put(languageKey, command);
-			const active = (await subscribers(this.ctx.storage, owner)).includes(chatId);
-			await sendMessage(token, chatId, formatMessage(group, command, messages[command].saved), menu(command, active));
+			await sendMessage(token, chatId, formatMessage(group, command, messages[command].saved), menu(command));
 			return;
 		}
 		const language = (await this.ctx.storage.get<Language>(languageKey)) ?? 'en';
 		const copy = messages[language];
 		if (command === 'alerts' || typeof command === 'object') {
-			const key = 'telegram:alerts:' + chatId;
-			const preferences =
-				command === 'alerts'
-					? { ...defaultAlerts, ...(await this.ctx.storage.get<AlertPreferences>(key)) }
-					: await this.ctx.storage.transaction(async (storage) => {
-							const saved = { ...defaultAlerts, ...(await storage.get<AlertPreferences>(key)) };
-							const updated =
-								command.type === 'leadTime' ? { ...saved, minutes: command.minutes } : { ...saved, [command.kind]: command.enabled };
-							await storage.put(key, updated);
-							return updated;
-						});
-			const active = (await subscribers(this.ctx.storage, owner)).includes(chatId);
-			const text = copy.alertSettings + (active ? '' : '\n\n' + copy.alertsPaused);
-			await sendMessage(token, chatId, formatMessage(group, language, text), alertMenu(language, preferences));
+			const panel = await this.alertSettings(owner, chatId, group, language, command === 'alerts' ? undefined : command);
+			await sendMessage(token, chatId, panel.text, panel.markup);
 		} else if (command === 'subscribe' || command === 'unsubscribe') {
 			const active = command === 'subscribe';
 			await setAlerts(this.ctx.storage, owner, chatId, active);
-			await sendMessage(
-				token,
-				chatId,
-				formatMessage(group, language, active ? copy.subscribed : copy.unsubscribed),
-				menu(language, active),
-			);
+			await sendMessage(token, chatId, formatMessage(group, language, active ? copy.subscribed : copy.unsubscribed), menu(language));
 		} else if (command === 'help' || command === 'back') {
-			const active = (await subscribers(this.ctx.storage, owner)).includes(chatId);
 			const guide = formatMessage(group, language, copy.welcome);
-			await sendMessage(token, chatId, guide, menu(language, active));
+			await sendMessage(token, chatId, guide, menu(language));
 		} else if (command === 'language') {
 			await sendMessage(token, chatId, formatMessage(group, language, copy.language), languageMenu);
 		} else {
 			const status = await this.status(group, language);
-			await sendMessage(token, chatId, status);
+			await sendMessage(token, chatId, status, menu(language));
 		}
+	}
+
+	private async alertSettings(
+		owner: string,
+		chatId: string,
+		group: string,
+		language: Language,
+		action?: ReturnType<typeof parseAlertAction>,
+	) {
+		const key = 'telegram:alerts:' + chatId;
+		let preferences = { ...defaultAlerts, ...(await this.ctx.storage.get<AlertPreferences>(key)) };
+		if (typeof action === 'boolean') {
+			await setAlerts(this.ctx.storage, owner, chatId, action);
+		} else if (action) {
+			preferences =
+				action.type === 'leadTime' ? { ...preferences, minutes: action.minutes } : { ...preferences, [action.kind]: action.enabled };
+			await this.ctx.storage.put(key, preferences);
+		}
+		const active = (await subscribers(this.ctx.storage, owner)).includes(chatId);
+		return alertPanel(group, language, preferences, active);
 	}
 
 	private async status(group: string, language: Language) {
 		const { check, now } = await this.getSchedule();
-		if ('result' in check && check.retainedAt === undefined) {
-			return currentSchedule(check.result, now, group, language, { checkedAt: check.checkedAt });
-		}
-		const lastSuccess = 'result' in check ? check : check.lastSuccess;
-		return currentSchedule(undefined, now, group, language, {
-			checkedAt: lastSuccess?.retainedAt ?? lastSuccess?.checkedAt,
-			stale: lastSuccess?.result.schedule,
-		});
+		const result = 'result' in check ? check.result : check.lastSuccess?.result;
+		return currentSchedule(result, now, group, language);
 	}
 
 	private async replyToCallback(token: string, owner: string, group: string, callback: NonNullable<TelegramUpdate['callback_query']>) {
@@ -291,8 +286,18 @@ export class ElectricityMonitor extends DurableObject<BotEnv> {
 			return;
 		const chatId = String(message.chat.id);
 		if (chatId !== owner && message.chat.type !== 'private') return;
-		if (!['status', 'pause', 'resume'].includes(data)) return;
+		const alertAction = parseAlertAction(data);
+		if (alertAction === undefined && !['status', 'pause', 'resume', 'view:today'].includes(data)) return;
 		const language = (await this.ctx.storage.get<Language>('telegram:language:' + chatId)) ?? 'en';
+		if (alertAction !== undefined) {
+			const panel = await this.alertSettings(owner, chatId, group, language, alertAction);
+			await editMessage(token, chatId, message.message_id, panel.text, panel.markup);
+			return;
+		}
+		if (data === 'view:today') {
+			await sendMessage(token, chatId, await this.status(group, language), menu(language));
+			return;
+		}
 		if (data === 'pause' || data === 'resume') await setAlerts(this.ctx.storage, owner, chatId, data === 'resume');
 		const status = await this.status(group, language);
 		await editMessage(token, chatId, message.message_id, status, { inline_keyboard: [] });
@@ -340,8 +345,10 @@ export class ElectricityMonitor extends DurableObject<BotEnv> {
 		const previous = state.get(key) as Snapshot | undefined;
 		const preferences = state.get(preferencesKey) as AlertPreferences | undefined;
 		const notice = notification(check.result, now, group, language, previous, preferences);
-		for (const { text, snapshot } of notice.messages) {
-			await sendMessage(token, chatId, text);
+		for (const { text, snapshot, kind } of notice.messages) {
+			const markup =
+				kind === 'update' ? { inline_keyboard: [[{ text: messages[language].todayButton, callback_data: 'view:today' }]] } : undefined;
+			await sendMessage(token, chatId, text, markup);
 			await this.ctx.storage.put(key, snapshot);
 		}
 		if (!notice.messages.length && JSON.stringify(notice.snapshot) !== JSON.stringify(previous)) {
